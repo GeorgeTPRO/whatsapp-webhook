@@ -11,10 +11,17 @@ app.use(express.json());
 // 1. Configure Firebase Admin (Add these to Render Env Vars)
 // You can get your service account JSON from Firebase Settings > Service Accounts
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount)
-  });
+  try {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
+    });
+    console.log('FIREBASE_INITIALIZED_SUCCESSFULLY');
+  } catch (e) {
+    console.error('FIREBASE_INIT_ERROR:', e.message);
+  }
+} else {
+  console.error('CRITICAL: FIREBASE_SERVICE_ACCOUNT environment variable is missing');
 }
 
 const db = admin.firestore();
@@ -56,7 +63,7 @@ app.post('/webhook', async (req, res) => {
       });
       console.log('Synced to Firestore');
     } catch (dbErr) {
-      console.error('DB Sync Error:', dbErr.message);
+      console.error('DB Sync Error:', dbErr);
     }
 
     // Auto-Reply Logic
