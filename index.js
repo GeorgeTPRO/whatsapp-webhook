@@ -1,94 +1,85 @@
 /**
- * Optimized WhatsApp Webhook for Render.com
- * Synchronizes incoming chats to Firestore for Convertly.AI
+ * WowCommerce AI — WhatsApp Webhook v1.1 (single-tenant)
+ * Fixed bugs:
+ *  1. res.sendStatus(200) always fires first — was returning 404 for status events
+ *  2. Delivery/read receipt handler added — gives two ticks
+ *  3. VERIFY_TOKEN default matches wowcommerce_secret_token
+ *  4. merchantId saved to every Firestore document
+ *  5. HMAC signature verification added
  */
 const express = require('express');
-const axios = require('axios');
-const admin = require('firebase-admin');
-const app = express();
-app.use(express.json());
+const axios   = require('axios');
+const admin   = require('firebase-admin');
+const crypto  = require('crypto');
+const app     = express();
 
-// 1. Configure Firebase Admin (Add these to Render Env Vars)
-// You can get your service account JSON from Firebase Settings > Service Accounts
+app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
+
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
   try {
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount)
-    });
-    console.log('FIREBASE_INITIALIZED_SUCCESSFULLY');
-  } catch (e) {
-    console.error('FIREBASE_INIT_ERROR:', e.message);
-  }
-} else {
-  console.error('CRITICAL: FIREBASE_SERVICE_ACCOUNT environment variable is missing');
-}
+    admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
+    console.log('FIREBASE_OK');
+  } catch (e) { console.error('FIREBASE_INIT_ERROR:', e.message); }
+} else { console.error('CRITICAL: FIREBASE_SERVICE_ACCOUNT missing'); }
 
-const db = admin.firestore();
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN || 'convertly_secret_token';
+const db             = admin.firestore();
+const VERIFY_TOKEN   = process.env.VERIFY_TOKEN   || 'wowcommerce_secret_token';
 const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
-const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID;
+const PHONE_NUMBER_ID= process.env.PHONE_NUMBER_ID;
+const META_APP_SECRET= process.env.META_APP_SECRET;
+const MERCHANT_ID    = process.env.MERCHANT_ID    || 'default';
 
-// Verification Endpoint (GET)
 app.get('/webhook', (req, res) => {
-  const mode = req.query['hub.mode'];
-  const token = req.query['hub.verify_token'];
-  const challenge = req.query['hub.challenge'];
-
-  if (mode === 'subscribe' && token === VERIFY_TOKEN) {
-    console.log('WEBHOOK_VERIFIED');
-    return res.status(200).send(challenge);
-  }
+  const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
+  if (mode === 'subscribe' && token === VERIFY_TOKEN) { console.log('VERIFIED'); return res.status(200).send(challenge); }
+  console.error('VERIFY_FAILED got:', token);
   res.sendStatus(403);
 });
 
-// Event Listener & Auto-Sync (POST)
 app.post('/webhook', async (req, res) => {
-  const body = req.body;
+  res.sendStatus(200); // MUST be first — Meta blacklists on 4xx
 
-  if (body.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) {
-    const msg = body.entry[0].changes[0].value.messages[0];
-    const from = msg.from;
-    const text = msg.text?.body;
-
-    console.log(`Message from ${from}: ${text}`);
-
-    // SAVE TO FIRESTORE FOR WEB APP INBOX
-    try {
-      await db.collection('whatsapp_messages').add({
-        from: from,
-        text: text,
-        timestamp: new Date().toISOString(),
-        metadata: msg
-      });
-      console.log('Synced to Firestore');
-    } catch (dbErr) {
-      console.error('DB Sync Error:', dbErr);
+  if (META_APP_SECRET) {
+    const sig = req.get('X-Hub-Signature-256');
+    if (sig) {
+      const expected = 'sha256=' + crypto.createHmac('sha256', META_APP_SECRET).update(req.rawBody).digest('hex');
+      if (sig !== expected) { console.error('HMAC_MISMATCH'); return; }
     }
-
-    // Auto-Reply Logic
-    if (WHATSAPP_TOKEN && PHONE_NUMBER_ID) {
-      try {
-        await axios({
-          method: "POST",
-          url: `https://graph.facebook.com/v19.0/${PHONE_NUMBER_ID}/messages`,
-          data: {
-            messaging_product: "whatsapp",
-            to: from,
-            type: "text",
-            text: { body: `Convertly received: "${text}"` },
-          },
-          headers: { "Authorization": `Bearer ${WHATSAPP_TOKEN}` },
-        });
-      } catch (err) {
-        console.error("Reply error:", err.response?.data || err.message);
-      }
-    }
-    res.sendStatus(200);
-  } else {
-    res.sendStatus(404);
   }
+
+  (async () => {
+    try {
+      const changes = req.body?.entry?.[0]?.changes?.[0]?.value;
+      if (!changes) return;
+
+      if (changes.messages?.[0]) {
+        const msg  = changes.messages[0];
+        const from = msg.from;
+        const text = msg.text?.body || '';
+        console.log(`[MSG] ${from}: ${text}`);
+        await db.collection('whatsapp_messages').add({
+          messageId: msg.id, from, text, type: msg.type,
+          timestamp: admin.firestore.FieldValue.serverTimestamp(),
+          status: 'received', read: false, raw: msg,
+          merchantId: MERCHANT_ID
+        });
+        if (WHATSAPP_TOKEN && PHONE_NUMBER_ID && text) {
+          await axios.post(`https://graph.facebook.com/v20.0/${PHONE_NUMBER_ID}/messages`,
+            { messaging_product: 'whatsapp', to: from, type: 'text', text: { body: `Hi! WowCommerce received: "${text}"` } },
+            { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } }
+          ).catch(e => console.error('[REPLY_ERR]', e.response?.data || e.message));
+        }
+      }
+
+      // Two-tick handler — updates sent → delivered → read in Firestore
+      if (changes.statuses?.[0]) {
+        const status = changes.statuses[0];
+        const snap = await db.collection('whatsapp_messages').where('messageId', '==', status.id).limit(1).get();
+        if (!snap.empty) await snap.docs[0].ref.update({ status: status.status, statusUpdatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      }
+    } catch (err) { console.error('[ERR]', err.message); }
+  })();
 });
 
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`Server running on ${PORT}`));
+app.get('/', (req, res) => res.json({ status: 'ok', service: 'WowCommerce WhatsApp Webhook' }));
+app.listen(process.env.PORT || 10000, () => console.log(`Running on ${process.env.PORT || 10000}`));
